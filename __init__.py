@@ -1,7 +1,7 @@
 """ComfyUI-LowRAMHelpers: run big two-model workflows (e.g. Wan 2.2 High + Low GGUF) on machines with
 little system RAM.
 
-Free model: once a sampler is done with a model, deletes that model's weights outright.
+Free model: once a sampler is done with a model (and/or the text encoder), deletes its weights outright.
   ComfyUI normally moves an unloaded model from the GPU back into system RAM (a 9.4 GB copy for a
   Wan 2.2 Q4 GGUF), so loading the Low model while the High one still sits in RAM can run out of RAM.
   Only deletes when ComfyUI runs with --cache-none: then every run reloads every model, so nothing
@@ -40,47 +40,52 @@ class RafFreeModel:
     FUNCTION = 'run'
     RETURN_TYPES = (ANY,)
     RETURN_NAMES = ('output',)
-    DESCRIPTION = 'Passes "anything" through, then deletes the model from VRAM and RAM (needs --cache-none).'
+    DESCRIPTION = ('Passes "anything" through, then deletes the connected model and/or text encoder (CLIP) '
+                   'from VRAM and RAM (needs --cache-none).')
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {'required': {'anything': (ANY, {}), 'model': ('MODEL', {})}}
+        return {'required': {'anything': (ANY, {})},
+                'optional': {'model': ('MODEL', {}), 'clip': ('CLIP', {})}}
 
-    def run(self, anything, model):
-        module = model.model
+    def run(self, anything, model=None, clip=None):
+        patchers = [p for p in (model, getattr(clip, 'patcher', None)) if p is not None]
+        if not patchers:
+            return (anything,)
         if not getattr(args, 'cache_none', False):
             logging.info('[Free model] no --cache-none: doing a normal unload instead of deleting')
             mm.unload_all_models()
             _free_cuda()
             return (anything,)
 
-        # forget it in ComfyUI's loaded list WITHOUT model_unload (that would copy it into RAM)
-        for i in range(len(mm.current_loaded_models) - 1, -1, -1):
-            lm = mm.current_loaded_models[i]
-            p = lm.model
-            if p is not None and getattr(p, 'model', None) is module:
-                if lm.model_finalizer is not None:
-                    lm.model_finalizer.detach()
-                    lm.model_finalizer = None
-                mm.current_loaded_models.pop(i)
-
-        # drop the weights themselves (GPU and RAM); every clone shares this module
         freed = 0
-        for m in module.modules():
-            for store in (m._parameters, m._buffers):
-                for k, t in list(store.items()):
-                    if t is not None:
-                        try:
-                            freed += t.nelement() * t.element_size()
-                        except Exception:
-                            pass
-                        store[k] = None
-        for attr in ('backup', 'object_patches_backup'):
-            d = getattr(model, attr, None)
-            if isinstance(d, dict):
-                d.clear()
+        for patcher in patchers:
+            module = patcher.model
+            # forget it in ComfyUI's loaded list WITHOUT model_unload (that would copy it into RAM)
+            for i in range(len(mm.current_loaded_models) - 1, -1, -1):
+                lm = mm.current_loaded_models[i]
+                p = lm.model
+                if p is not None and getattr(p, 'model', None) is module:
+                    if lm.model_finalizer is not None:
+                        lm.model_finalizer.detach()
+                        lm.model_finalizer = None
+                    mm.current_loaded_models.pop(i)
+            # drop the weights themselves (GPU and RAM); every clone shares this module
+            for m in module.modules():
+                for store in (m._parameters, m._buffers):
+                    for k, t in list(store.items()):
+                        if t is not None:
+                            try:
+                                freed += t.nelement() * t.element_size()
+                            except Exception:
+                                pass
+                            store[k] = None
+            for attr in ('backup', 'object_patches_backup'):
+                d = getattr(patcher, attr, None)
+                if isinstance(d, dict):
+                    d.clear()
         _free_cuda()
-        logging.info(f'[Free model] deleted {freed / 1024 ** 3:.1f} GB of model weights')
+        logging.info(f'[Free model] deleted {freed / 1024 ** 3:.1f} GB of weights')
         return (anything,)
 
 
